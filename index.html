@@ -119,8 +119,7 @@ h1{
   padding:12px 15px;font-size:13.5px;color:var(--ink);cursor:pointer;line-height:1.4;
 }
 .q-option:hover:not(.locked){border-color:var(--accent);}
-.q-option.correct{border-color:var(--fin);background:rgba(111,191,115,.12);}
-.q-option.wrong{border-color:var(--med);background:rgba(226,99,122,.12);}
+.q-option.selected{border-color:var(--accent);background:rgba(227,168,87,.12);}
 .q-option.locked{cursor:default;}
 .q-next{
   font-family:'IBM Plex Mono',monospace;font-size:12px;color:var(--bg);
@@ -1035,8 +1034,7 @@ function questionHTML(){
     let cls = 'q-option';
     if(sel !== null){
       cls += ' locked';
-      if(i===q.correctIndex) cls += ' correct';
-      else if(i===sel) cls += ' wrong';
+      if(i===sel) cls += ' selected';
     }
     return `<button class="${cls}" data-i="${i}">${opt}</button>`;
   }).join('');
