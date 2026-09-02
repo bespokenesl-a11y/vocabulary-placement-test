@@ -80,6 +80,11 @@ h1{font-family:'Fraunces',Georgia,serif;font-weight:600;font-size:clamp(24px,5vw
 .word-list .w-bad{color:var(--bad);}
 .big-pct{font-family:'Fraunces',Georgia,serif;font-size:44px;font-weight:700;margin:10px 0;}
 .footer-note{color:var(--ink-dim);font-size:11.5px;margin-top:22px;text-align:center;font-family:'IBM Plex Mono',monospace;}
+.sentence-input{width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 14px;color:var(--ink);font-family:'Inter',system-ui,-apple-system,sans-serif;font-size:14px;line-height:1.5;resize:vertical;}
+.sentence-input:focus{outline:none;border-color:var(--accent);}
+.btn-ghost{font-family:'IBM Plex Mono',monospace;font-size:12px;padding:10px 16px;border-radius:8px;cursor:pointer;background:transparent;color:var(--ink-dim);border:1px solid var(--line);}
+.btn-ghost:hover{border-color:var(--ink-dim);color:var(--ink);}
+.category-pick-btn{cursor:pointer;}
 </style>
 
 <div class="wrap">
@@ -619,61 +624,6 @@ function loadSession(){
   catch(e){ return null; }
 }
 
-let currentUser = null;
-let userSession = null;
-
-async function loadCurrentUser(){
-  const session = loadSession();
-  if(!session || !session.access_token) return null;
-  userSession = session;
-  try{
-    const res = await fetch(SUPABASE_URL + '/auth/v1/user', {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + session.access_token }
-    });
-    if(!res.ok) return null;
-    const user = await res.json();
-    return { id: user.id, email: user.email };
-  }catch(e){ return null; }
-}
-
-async function loadOpenGroup(userId){
-  try{
-    const url = SUPABASE_URL + '/rest/v1/vocab_training_groups?user_id=eq.' + encodeURIComponent(userId) + '&status=neq.completed&order=round_number.desc&limit=1';
-    const res = await fetch(url, {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + userSession.access_token }
-    });
-    if(!res.ok) return null;
-    const rows = await res.json();
-    return rows[0] || null;
-  }catch(e){ return null; }
-}
-
-async function loadTrainerStatus(userId){
-  try{
-    const url = SUPABASE_URL + '/rest/v1/profiles?id=eq.' + encodeURIComponent(userId) + '&select=is_trainer,trainer_frozen';
-    const res = await fetch(url, {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + userSession.access_token }
-    });
-    if(!res.ok) return false;
-    const rows = await res.json();
-    const p = rows[0];
-    return !!(p && p.is_trainer && !p.trainer_frozen);
-  }catch(e){ return false; }
-}
-
-function buildDemoGroup(){
-  const catKeys = Object.keys(DATA);
-  const words = [];
-  const perCat = Math.max(1, Math.ceil(8 / catKeys.length));
-  catKeys.forEach(function(cat){
-    const pool = DATA[cat].words;
-    for(let i = 0; i < perCat && i < pool.length; i++){
-      words.push({ word: pool[i][0], category: cat });
-    }
-  });
-  return { id: 'demo', round_number: 'Demo', words: shuffleArray(words).slice(0, 8), isDemo: true };
-}
-
 function escHtml(s){
   return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
@@ -687,38 +637,20 @@ function shuffleArray(arr){
   return a;
 }
 
-function findWordEntry(category, word){
-  const cat = DATA[category];
-  if(!cat) return null;
-  return cat.words.find(function(w){ return w[0] === word; }) || null;
-}
-
-function buildQuestions(group){
-  const qs = [];
-  (group.words || []).forEach(function(item){
-    const entry = findWordEntry(item.category, item.word);
-    if(!entry) return;
-    const cat = DATA[item.category];
-    const allDefs = cat.words.map(function(w){ return w[2]; });
-    const word = entry[0], ipa = entry[1], def = entry[2];
-    const distractors = [];
-    let attempts = 0;
-    while(distractors.length < 3 && attempts < 80){
-      attempts++;
-      const d = allDefs[Math.floor(Math.random()*allDefs.length)];
-      if(d !== def && distractors.indexOf(d) === -1) distractors.push(d);
-    }
-    const options = shuffleArray([def].concat(distractors));
-    qs.push({ word: word, ipa: ipa, category: item.category, def: def, options: options, correctIndex: options.indexOf(def) });
-  });
-  return shuffleArray(qs);
-}
+let userSession = null;
+let currentUser = null;
 
 let state = {
   phase: 'loading',
+  openGroups: [],
   group: null,
-  questions: [], answers: [], qIndex: 0,
-  masteredCount: 0, pct: 0,
+  queue: [],
+  qi: 0,
+  currentQuestion: null,
+  mcChosen: null,
+  results: {},
+  pct: 0,
+  masteredCount: 0,
   saveError: null
 };
 
@@ -735,41 +667,22 @@ function noRoundHTML(){
   return '<div class="test-card test-start"><h2>Nothing to check right now</h2><p>You do not have an open training round waiting for a check-in. Reach out to your instructor if you think that is wrong.</p></div>';
 }
 
-function introHTML(){
-  const n = (state.group.words || []).length;
-  const heading = state.group.isDemo ? 'Demo round' : ('Round ' + state.group.round_number + ' check-in');
-  const desc = state.group.isDemo
-    ? (n + ' sample words across every category, so you can walk a student through what a check-in looks like. Nothing here gets saved.')
-    : (n + ' words from your last round. Answer as best you can, then submit.');
-  return '<div class="test-card test-start"><h2>' + heading + '</h2><p>' + desc + '</p><div class="result-actions"><button class="btn-accent" id="start-check">Start</button></div></div>';
+function categoryPickerHTML(){
+  const rows = state.openGroups.map(function(g){
+    const label = (DATA[g.category] && DATA[g.category].label) || g.category;
+    return '<button class="q-option category-pick-btn" data-id="' + g.id + '">' + escHtml(label) + ' — round ' + g.round_number + ' (' + (g.words||[]).length + ' words)</button>';
+  }).join('');
+  return '<div class="test-card test-start"><h2>Pick a round to check in on</h2><p>You have more than one open training round right now.</p><div class="q-options">' + rows + '</div></div>';
 }
 
-function questionHTML(){
-  const q = state.questions[state.qIndex];
-  const chosen = state.answers[state.qIndex];
-  const locked = chosen !== null;
-  const pct = Math.round((state.qIndex / state.questions.length) * 100);
-  let optsHtml = '';
-  q.options.forEach(function(opt, i){
-    let cls = 'q-option';
-    if(locked){
-      if(i === q.correctIndex) cls += ' correct';
-      else if(i === chosen) cls += ' wrong';
-      else cls += ' locked';
-      if(i !== chosen && i !== q.correctIndex) cls += ' locked';
-      cls += ' locked';
-    }
-    optsHtml += '<button class="' + cls + '" data-i="' + i + '">' + escHtml(opt) + '</button>';
-  });
-  return '<div class="test-card">' +
-    '<div class="q-progress">QUESTION ' + (state.qIndex + 1) + ' OF ' + state.questions.length + '</div>' +
-    '<div class="q-progress-bar"><div class="q-progress-fill" style="width:' + pct + '%;"></div></div>' +
-    '<div class="q-cat">' + escHtml(q.category) + '</div>' +
-    '<div class="q-word">' + escHtml(q.word) + '</div>' +
-    '<div class="q-ipa">' + escHtml(q.ipa) + '</div>' +
-    '<div class="q-options">' + optsHtml + '</div>' +
-    '<button class="q-next" id="q-next-btn" ' + (locked ? '' : 'disabled') + '>' + (state.qIndex < state.questions.length - 1 ? 'Next' : 'Finish') + '</button>' +
-    '</div>';
+function introHTML(){
+  const n = (state.group.words || []).length;
+  const catLabel = (DATA[state.group.category] && DATA[state.group.category].label) || state.group.category;
+  const heading = state.group.isDemo ? ('Demo round (' + catLabel + ')') : (catLabel + ' — round ' + state.group.round_number);
+  const desc = state.group.isDemo
+    ? (n + ' sample words, so you can walk a student through what a training round looks like. Nothing here gets saved.')
+    : (n + ' words from your pre-test. For each word you\'ll get four quick steps — a synonym check, a definition match, a fill-in-the-blank, and finally writing your own sentence. If you miss or skip the sentence step, that word comes back around once more before you\'re done.');
+  return '<div class="test-card test-start"><h2>' + heading + '</h2><p>' + desc + '</p><div class="result-actions"><button class="btn-accent" id="start-check">Start</button></div></div>';
 }
 
 function savingHTML(){
@@ -778,15 +691,16 @@ function savingHTML(){
 
 function doneHTML(){
   let rows = '';
-  state.questions.forEach(function(q, i){
-    const correct = state.answers[i] === q.correctIndex;
-    rows += '<div class="' + (correct ? 'w-ok' : 'w-bad') + '">' + (correct ? '\u2713' : '\u2717') + ' ' + escHtml(q.word) + '</div>';
+  (state.group.words || []).forEach(function(w){
+    const status = state.results[w.word] || 'skipped';
+    const ok = status === 'correct';
+    rows += '<div class="' + (ok ? 'w-ok' : 'w-bad') + '">' + (ok ? '✓' : '✗') + ' ' + escHtml(w.word) + (ok ? '' : ' (' + status + ')') + '</div>';
   });
-  const congrats = state.pct >= 85
-    ? '<p style="color:var(--ok);">Hearty congratulations, that clears the 85% bar for this round!</p>'
-    : '<p>Not quite at 85% yet on this round. The missed words below will carry into the next round.</p>';
+  const congrats = state.pct >= 90
+    ? '<p style="color:var(--ok);">Hearty congratulations, that\'s 90% or better this round!</p>'
+    : '<p>Not quite at 90% this round — training is just practice, so no worries. Anything still missed will come back around in a future round.</p>';
   const saveNote = state.group.isDemo
-    ? '<p style="color:var(--ink-dim);font-size:12.5px;">Demo round \u2014 nothing was saved.</p>'
+    ? '<p style="color:var(--ink-dim);font-size:12.5px;">Demo round — nothing was saved.</p>'
     : (state.saveError
       ? '<p style="color:var(--bad);">Your answers were scored, but saving failed (' + escHtml(state.saveError) + '). Please let your instructor know.</p>'
       : '<p style="color:var(--ink-dim);font-size:12.5px;">Saved. Your instructor will see this and follow up.</p>');
@@ -799,78 +713,313 @@ function doneHTML(){
     '</div>';
 }
 
+function mcStepHTML(){
+  const item = state.queue[state.qi];
+  const q = state.currentQuestion;
+  const chosen = state.mcChosen;
+  const locked = chosen !== null;
+  const stepLabels = ['Synonym in context','Match the definition','Fill in the blank'];
+  const pct = Math.round((item.step / 4) * 100);
+  const passNote = item.pass === 2 ? '<div class="q-cat" style="color:var(--bad);">One more time on this word</div>' : '';
+  let optsHtml = '';
+  q.options.forEach(function(opt, i){
+    let cls = 'q-option';
+    if (locked){
+      if (i === q.correctIndex) cls += ' correct';
+      else if (i === chosen) cls += ' wrong';
+      else cls += ' locked';
+    }
+    optsHtml += '<button class="' + cls + '" data-i="' + i + '">' + escHtml(opt) + '</button>';
+  });
+  let promptLine;
+  if (q.type === 'synonym'){
+    promptLine = '<div class="q-word" style="font-size:16px;font-weight:400;color:var(--ink-dim);">' + escHtml(q.example) + '</div><div class="q-cat">Which word is closest in meaning to <b>' + escHtml(q.word) + '</b>?</div>';
+  } else if (q.type === 'definition'){
+    promptLine = '<div class="q-word">' + escHtml(q.word) + '</div><div class="q-ipa">' + escHtml(q.ipa) + '</div>';
+  } else {
+    promptLine = '<div class="q-word" style="font-size:16px;font-weight:400;">' + escHtml(q.sentence) + '</div><div class="q-cat">Which word belongs in the blank?</div>';
+  }
+  return '<div class="test-card">' +
+    '<div class="q-progress">STEP ' + (item.step + 1) + ' OF 4 — ' + escHtml(stepLabels[item.step]) + '</div>' +
+    '<div class="q-progress-bar"><div class="q-progress-fill" style="width:' + pct + '%;"></div></div>' +
+    passNote +
+    promptLine +
+    '<div class="q-options">' + optsHtml + '</div>' +
+    '<button class="q-next" id="q-next-btn" ' + (locked ? '' : 'disabled') + '>Next</button>' +
+    '</div>';
+}
+
+function sentenceStepHTML(){
+  const item = state.queue[state.qi];
+  const entry = item.entry;
+  const passNote = item.pass === 2 ? '<div class="q-cat" style="color:var(--bad);">Last step for this word</div>' : '';
+  return '<div class="test-card">' +
+    '<div class="q-progress">STEP 4 OF 4 — Use it in a sentence</div>' +
+    '<div class="q-progress-bar"><div class="q-progress-fill" style="width:75%;"></div></div>' +
+    passNote +
+    '<div class="q-word">' + escHtml(entry[0]) + '</div>' +
+    '<div class="q-ipa">' + escHtml(entry[1]) + '</div>' +
+    '<div class="q-cat" style="margin-bottom:10px;">' + escHtml(entry[2]) + '</div>' +
+    '<textarea id="sentence-input" class="sentence-input" rows="3" placeholder="Write your own sentence using ‘' + escHtml(entry[0]) + '’..."></textarea>' +
+    '<div class="result-actions" style="margin-top:14px;">' +
+    '<button class="btn-accent" id="sentence-submit">Submit</button>' +
+    '<button class="btn-ghost" id="sentence-skip">Skip this one</button>' +
+    '</div></div>';
+}
+
 function render(){
   const root = document.getElementById('root');
-  if(state.phase === 'loading') root.innerHTML = loadingHTML();
-  else if(state.phase === 'account-error') root.innerHTML = accountErrorHTML();
-  else if(state.phase === 'no-round') root.innerHTML = noRoundHTML();
-  else if(state.phase === 'intro') root.innerHTML = introHTML();
-  else if(state.phase === 'running') root.innerHTML = questionHTML();
-  else if(state.phase === 'saving') root.innerHTML = savingHTML();
-  else if(state.phase === 'done') root.innerHTML = doneHTML();
+  if (state.phase === 'loading') root.innerHTML = loadingHTML();
+  else if (state.phase === 'account-error') root.innerHTML = accountErrorHTML();
+  else if (state.phase === 'no-round') root.innerHTML = noRoundHTML();
+  else if (state.phase === 'category-picker') root.innerHTML = categoryPickerHTML();
+  else if (state.phase === 'intro') root.innerHTML = introHTML();
+  else if (state.phase === 'running'){
+    const item = state.queue[state.qi];
+    root.innerHTML = (item && item.step === 3) ? sentenceStepHTML() : mcStepHTML();
+  }
+  else if (state.phase === 'saving') root.innerHTML = savingHTML();
+  else if (state.phase === 'done') root.innerHTML = doneHTML();
   wire();
 }
 
 function wire(){
   const root = document.getElementById('root');
   const startBtn = document.getElementById('start-check');
-  if(startBtn) startBtn.onclick = startQuiz;
+  if (startBtn) startBtn.onclick = startQuiz;
+
+  const catBtns = root.querySelectorAll('.category-pick-btn');
+  if (catBtns.length) catBtns.forEach(function(b){ b.onclick = function(){ selectCategoryGroup(b.getAttribute('data-id')); }; });
+
   const opts = root.querySelectorAll('.q-options .q-option');
-  if(opts.length && state.answers[state.qIndex] === null){
-    opts.forEach(function(o){ o.onclick = function(){ selectOption(parseInt(o.getAttribute('data-i'), 10)); }; });
+  if (opts.length && state.mcChosen === null){
+    opts.forEach(function(o){ o.onclick = function(){ selectMCOption(parseInt(o.getAttribute('data-i'), 10)); }; });
   }
   const nextBtn = document.getElementById('q-next-btn');
-  if(nextBtn) nextBtn.onclick = nextQuestion;
+  if (nextBtn) nextBtn.onclick = advanceStep;
+
+  const submitBtn = document.getElementById('sentence-submit');
+  if (submitBtn) submitBtn.onclick = function(){
+    const val = document.getElementById('sentence-input').value;
+    handleSentenceOutcome(val, false);
+  };
+  const skipBtn = document.getElementById('sentence-skip');
+  if (skipBtn) skipBtn.onclick = function(){ handleSentenceOutcome('', true); };
+}
+
+function findWordEntry(category, word){
+  const cat = DATA[category];
+  if(!cat) return null;
+  return cat.words.find(function(w){ return w[0] === word; }) || null;
+}
+
+function buildSynonymQuestion(entry){
+  const correct = entry[4];
+  const options = shuffleArray([entry[4], entry[5], entry[6]]);
+  return { type: 'synonym', word: entry[0], ipa: entry[1], example: entry[3], options: options, correctIndex: options.indexOf(correct) };
+}
+
+function buildDefinitionQuestion(entry, categoryWords){
+  const def = entry[2];
+  const allDefs = categoryWords.map(function(w){ return w[2]; });
+  const distractors = [];
+  let attempts = 0;
+  while(distractors.length < 3 && attempts < 80){
+    attempts++;
+    const d = allDefs[Math.floor(Math.random()*allDefs.length)];
+    if(d !== def && distractors.indexOf(d) === -1) distractors.push(d);
+  }
+  const options = shuffleArray([def].concat(distractors));
+  return { type: 'definition', word: entry[0], ipa: entry[1], options: options, correctIndex: options.indexOf(def) };
+}
+
+function blankOutWord(sentence, word){
+  const re = new RegExp('\\b' + word.replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + '\\b', 'i');
+  return (sentence || '').replace(re, '_____');
+}
+
+function buildFillBlankQuestion(entry, categoryWords, roundWords){
+  const word = entry[0];
+  const sentence = blankOutWord(entry[3], word);
+  let candidates = (roundWords||[]).filter(function(w){ return w !== word; });
+  if (candidates.length < 3){
+    let pool = categoryWords.map(function(w){ return w[0]; }).filter(function(w){ return w !== word && candidates.indexOf(w) === -1; });
+    pool = shuffleArray(pool);
+    while (candidates.length < 3 && pool.length) candidates.push(pool.pop());
+  }
+  candidates = shuffleArray(candidates).slice(0,3);
+  const bank = shuffleArray([word].concat(candidates));
+  return { type: 'fillblank', word: word, sentence: sentence, options: bank, correctIndex: bank.indexOf(word) };
+}
+
+function sentenceHeuristicPasses(text, entry){
+  const word = (entry[0] || '').toLowerCase();
+  const t = (text || '').trim();
+  if (!t) return false;
+  const wordCount = t.split(/\s+/).filter(Boolean).length;
+  if (wordCount < 4) return false;
+  if (t.length < 10) return false;
+  const stem = word.length > 5 ? word.slice(0, -2) : (word.length > 3 ? word.slice(0, -1) : word);
+  const re = new RegExp('\\b' + stem.replace(/[.*+?^${}()|[\]\\]/g,'\\$&') + '\\w*\\b', 'i');
+  return re.test(t);
+}
+
+function buildStepQuestion(item){
+  const entry = item.entry;
+  const categoryWords = DATA[state.group.category].words;
+  if (item.step === 0) return buildSynonymQuestion(entry);
+  if (item.step === 1) return buildDefinitionQuestion(entry, categoryWords);
+  if (item.step === 2) return buildFillBlankQuestion(entry, categoryWords, (state.group.words||[]).map(function(w){ return w.word; }));
+  return null;
+}
+
+function selectMCOption(i){
+  if (state.mcChosen !== null) return;
+  state.mcChosen = i;
+  render();
+}
+
+function advanceStep(){
+  const item = state.queue[state.qi];
+  item.step++;
+  state.mcChosen = null;
+  state.currentQuestion = item.step <= 2 ? buildStepQuestion(item) : null;
+  render();
+}
+
+function handleSentenceOutcome(text, skipped){
+  const item = state.queue[state.qi];
+  const passed = !skipped && sentenceHeuristicPasses(text, item.entry);
+  if (item.pass === 1){
+    if (passed){
+      state.results[item.word] = 'correct';
+    } else {
+      state.queue.push({ word: item.word, entry: item.entry, pass: 2, step: 0 });
+    }
+  } else {
+    state.results[item.word] = passed ? 'correct' : (skipped ? 'skipped' : 'missed');
+  }
+  state.qi++;
+  const next = state.queue[state.qi];
+  if (!next){ finishRound(); return; }
+  state.mcChosen = null;
+  state.currentQuestion = next.step <= 2 ? buildStepQuestion(next) : null;
+  render();
 }
 
 function startQuiz(){
-  state.questions = buildQuestions(state.group);
-  if(!state.questions.length){
-    state.phase = 'no-round';
-    render();
-    return;
-  }
-  state.answers = new Array(state.questions.length).fill(null);
-  state.qIndex = 0;
+  state.queue = (state.group.words || []).map(function(w){
+    const entry = findWordEntry(state.group.category, w.word);
+    return entry ? { word: w.word, entry: entry, pass: 1, step: 0 } : null;
+  }).filter(Boolean);
+  state.qi = 0;
+  state.results = {};
+  state.saveError = null;
+  if (!state.queue.length){ state.phase = 'no-round'; render(); return; }
+  state.mcChosen = null;
+  state.currentQuestion = buildStepQuestion(state.queue[0]);
   state.phase = 'running';
   render();
 }
 
-function selectOption(i){
-  if(state.answers[state.qIndex] !== null) return;
-  state.answers[state.qIndex] = i;
+function selectCategoryGroup(id){
+  state.group = state.openGroups.find(function(g){ return g.id === id; }) || state.group;
+  state.phase = 'intro';
   render();
 }
 
-function nextQuestion(){
-  if(state.qIndex < state.questions.length - 1){
-    state.qIndex++;
-    render();
-  } else {
-    finishQuiz();
-  }
+async function loadCurrentUser(){
+  const session = loadSession();
+  if(!session || !session.access_token) return null;
+  userSession = session;
+  try{
+    const res = await fetch(SUPABASE_URL + '/auth/v1/user', {
+      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + session.access_token }
+    });
+    if(!res.ok) return null;
+    const user = await res.json();
+    return { id: user.id, email: user.email };
+  }catch(e){ return null; }
 }
 
-async function finishQuiz(){
-  const updatedWords = (state.group.words || []).map(function(w){
-    const qIdx = state.questions.findIndex(function(q){ return q.word === w.word && q.category === w.category; });
-    if(qIdx === -1) return w;
-    const correct = state.answers[qIdx] === state.questions[qIdx].correctIndex;
-    return { word: w.word, category: w.category, status: correct ? 'mastered' : 'missed' };
-  });
-  const masteredNow = updatedWords.filter(function(w){ return w.status === 'mastered'; }).length;
-  const pct = updatedWords.length ? Math.round((masteredNow / updatedWords.length) * 1000) / 10 : 0;
-  state.masteredCount = masteredNow;
-  state.pct = pct;
+async function loadTrainerStatus(userId){
+  try{
+    const url = SUPABASE_URL + '/rest/v1/profiles?id=eq.' + encodeURIComponent(userId) + '&select=is_trainer,trainer_frozen';
+    const res = await fetch(url, {
+      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + userSession.access_token }
+    });
+    if(!res.ok) return false;
+    const rows = await res.json();
+    const p = rows[0];
+    return !!(p && p.is_trainer && !p.trainer_frozen);
+  }catch(e){ return false; }
+}
+
+async function loadOpenGroups(userId){
+  try{
+    const url = SUPABASE_URL + '/rest/v1/vocab_training_groups?user_id=eq.' + encodeURIComponent(userId) + '&status=eq.assigned&order=category.asc,round_number.asc';
+    const res = await fetch(url, {
+      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + userSession.access_token }
+    });
+    if(!res.ok) return [];
+    return await res.json();
+  }catch(e){ return []; }
+}
+
+async function loadPreTestMissedForCategory(userId, category){
+  try{
+    const url = SUPABASE_URL + '/rest/v1/placement_results?user_id=eq.' + encodeURIComponent(userId) + '&test_type=eq.pre&select=results&order=created_at.desc&limit=1';
+    const res = await fetch(url, {
+      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + userSession.access_token }
+    });
+    if(!res.ok) return [];
+    const rows = await res.json();
+    const row = rows[0];
+    return (row && row.results && row.results[category] && row.results[category].missed) || [];
+  }catch(e){ return []; }
+}
+
+async function loadAllRoundsForCategory(userId, category){
+  try{
+    const url = SUPABASE_URL + '/rest/v1/vocab_training_groups?user_id=eq.' + encodeURIComponent(userId) + '&category=eq.' + encodeURIComponent(category) + '&select=id,words,status';
+    const res = await fetch(url, {
+      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + userSession.access_token }
+    });
+    if(!res.ok) return [];
+    return await res.json();
+  }catch(e){ return []; }
+}
+
+async function finishRound(){
   state.phase = 'saving';
-  state.saveError = null;
   render();
-  if(state.group.isDemo){
+  const updatedWords = (state.group.words || []).map(function(w){
+    return { word: w.word, status: state.results[w.word] || 'skipped' };
+  });
+  const correctCount = updatedWords.filter(function(w){ return w.status === 'correct'; }).length;
+  state.pct = updatedWords.length ? Math.round((correctCount / updatedWords.length) * 1000) / 10 : 0;
+  state.masteredCount = correctCount;
+
+  if (state.group.isDemo){
     state.phase = 'done';
     render();
     return;
   }
+
   try{
+    const missed = await loadPreTestMissedForCategory(currentUser.id, state.group.category);
+    const otherRounds = await loadAllRoundsForCategory(currentUser.id, state.group.category);
+    const trainedWords = {};
+    otherRounds.forEach(function(r){
+      const words = (r.id === state.group.id) ? updatedWords : (r.words || []);
+      words.forEach(function(w){ trainedWords[w.word] = true; });
+    });
+    updatedWords.forEach(function(w){ trainedWords[w.word] = true; });
+    const allTrained = missed.length > 0 && missed.every(function(w){ return trainedWords[w]; });
+    const newStatus = allTrained ? 'ready_for_post_test' : 'completed';
+    const patchBody = { words: updatedWords, status: newStatus, completed_at: new Date().toISOString(), notes: 'Training pct: ' + state.pct + '%' };
+    if (newStatus === 'ready_for_post_test') patchBody.ready_at = new Date().toISOString();
+
     const res = await fetch(SUPABASE_URL + '/rest/v1/vocab_training_groups?id=eq.' + encodeURIComponent(state.group.id), {
       method: 'PATCH',
       headers: {
@@ -879,7 +1028,7 @@ async function finishQuiz(){
         'Content-Type': 'application/json',
         Prefer: 'return=minimal'
       },
-      body: JSON.stringify({ words: updatedWords, status: 'completed', post_test_pct: pct, completed_at: new Date().toISOString() })
+      body: JSON.stringify(patchBody)
     });
     if(!res.ok){
       const t = await res.text().catch(function(){ return ''; });
@@ -892,7 +1041,15 @@ async function finishQuiz(){
   render();
 }
 
-(async function init(){
+function buildDemoGroup(){
+  const catKeys = Object.keys(DATA);
+  const cat = catKeys[Math.floor(Math.random() * catKeys.length)];
+  const pool = DATA[cat].words.slice();
+  const words = shuffleArray(pool).slice(0, 6).map(function(w){ return { word: w[0], status: null }; });
+  return { id: 'demo', category: cat, round_number: 'Demo', words: words, isDemo: true };
+}
+
+async function init(){
   render();
   currentUser = await loadCurrentUser();
   if(!currentUser){
@@ -900,8 +1057,8 @@ async function finishQuiz(){
     render();
     return;
   }
-  const group = await loadOpenGroup(currentUser.id);
-  if(!group){
+  const groups = await loadOpenGroups(currentUser.id);
+  if(!groups.length){
     const isTrainer = await loadTrainerStatus(currentUser.id);
     if(isTrainer){
       state.group = buildDemoGroup();
@@ -913,8 +1070,15 @@ async function finishQuiz(){
     render();
     return;
   }
-  state.group = group;
-  state.phase = 'intro';
+  state.openGroups = groups;
+  if (groups.length === 1){
+    state.group = groups[0];
+    state.phase = 'intro';
+  } else {
+    state.phase = 'category-picker';
+  }
   render();
-})();
+}
+
+init();
 </script>
