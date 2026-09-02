@@ -648,6 +648,32 @@ async function loadOpenGroup(userId){
   }catch(e){ return null; }
 }
 
+async function loadTrainerStatus(userId){
+  try{
+    const url = SUPABASE_URL + '/rest/v1/profiles?id=eq.' + encodeURIComponent(userId) + '&select=is_trainer,trainer_frozen';
+    const res = await fetch(url, {
+      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + userSession.access_token }
+    });
+    if(!res.ok) return false;
+    const rows = await res.json();
+    const p = rows[0];
+    return !!(p && p.is_trainer && !p.trainer_frozen);
+  }catch(e){ return false; }
+}
+
+function buildDemoGroup(){
+  const catKeys = Object.keys(DATA);
+  const words = [];
+  const perCat = Math.max(1, Math.ceil(8 / catKeys.length));
+  catKeys.forEach(function(cat){
+    const pool = DATA[cat].words;
+    for(let i = 0; i < perCat && i < pool.length; i++){
+      words.push({ word: pool[i][0], category: cat });
+    }
+  });
+  return { id: 'demo', round_number: 'Demo', words: shuffleArray(words).slice(0, 8), isDemo: true };
+}
+
 function escHtml(s){
   return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
@@ -711,7 +737,11 @@ function noRoundHTML(){
 
 function introHTML(){
   const n = (state.group.words || []).length;
-  return '<div class="test-card test-start"><h2>Round ' + state.group.round_number + ' check-in</h2><p>' + n + ' words from your last round. Answer as best you can, then submit.</p><div class="result-actions"><button class="btn-accent" id="start-check">Start</button></div></div>';
+  const heading = state.group.isDemo ? 'Demo round' : ('Round ' + state.group.round_number + ' check-in');
+  const desc = state.group.isDemo
+    ? (n + ' sample words across every category, so you can walk a student through what a check-in looks like. Nothing here gets saved.')
+    : (n + ' words from your last round. Answer as best you can, then submit.');
+  return '<div class="test-card test-start"><h2>' + heading + '</h2><p>' + desc + '</p><div class="result-actions"><button class="btn-accent" id="start-check">Start</button></div></div>';
 }
 
 function questionHTML(){
@@ -755,11 +785,13 @@ function doneHTML(){
   const congrats = state.pct >= 85
     ? '<p style="color:var(--ok);">Hearty congratulations, that clears the 85% bar for this round!</p>'
     : '<p>Not quite at 85% yet on this round. The missed words below will carry into the next round.</p>';
-  const saveNote = state.saveError
-    ? '<p style="color:var(--bad);">Your answers were scored, but saving failed (' + escHtml(state.saveError) + '). Please let your instructor know.</p>'
-    : '<p style="color:var(--ink-dim);font-size:12.5px;">Saved. Your instructor will see this and follow up.</p>';
+  const saveNote = state.group.isDemo
+    ? '<p style="color:var(--ink-dim);font-size:12.5px;">Demo round \u2014 nothing was saved.</p>'
+    : (state.saveError
+      ? '<p style="color:var(--bad);">Your answers were scored, but saving failed (' + escHtml(state.saveError) + '). Please let your instructor know.</p>'
+      : '<p style="color:var(--ink-dim);font-size:12.5px;">Saved. Your instructor will see this and follow up.</p>');
   return '<div class="test-card">' +
-    '<div class="q-prompt">Round ' + state.group.round_number + ' results</div>' +
+    '<div class="q-prompt">' + (state.group.isDemo ? 'Demo round' : ('Round ' + state.group.round_number)) + ' results</div>' +
     '<div class="big-pct">' + state.pct + '%</div>' +
     congrats +
     '<div class="word-list">' + rows + '</div>' +
@@ -833,6 +865,11 @@ async function finishQuiz(){
   state.phase = 'saving';
   state.saveError = null;
   render();
+  if(state.group.isDemo){
+    state.phase = 'done';
+    render();
+    return;
+  }
   try{
     const res = await fetch(SUPABASE_URL + '/rest/v1/vocab_training_groups?id=eq.' + encodeURIComponent(state.group.id), {
       method: 'PATCH',
@@ -865,6 +902,13 @@ async function finishQuiz(){
   }
   const group = await loadOpenGroup(currentUser.id);
   if(!group){
+    const isTrainer = await loadTrainerStatus(currentUser.id);
+    if(isTrainer){
+      state.group = buildDemoGroup();
+      state.phase = 'intro';
+      render();
+      return;
+    }
     state.phase = 'no-round';
     render();
     return;
