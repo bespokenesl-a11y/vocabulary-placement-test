@@ -1090,6 +1090,7 @@ function doneHTML(){
     </table>
     <div class="result-actions">
       <button class="btn-accent" id="begin-training-btn">Ready to begin training?</button>
+      <button class="btn-ghost" id="another-assessment-btn">Take another assessment</button>
     </div>
     <div id="beginTrainingMsg"></div>
   </div>`;
@@ -1138,6 +1139,8 @@ function wire(){
   if(retryBtn) retryBtn.onclick = retrySave;
   const beginTrainingBtn = document.getElementById('begin-training-btn');
   if(beginTrainingBtn) beginTrainingBtn.onclick = requestSubscription;
+  const anotherAssessmentBtn = document.getElementById('another-assessment-btn');
+  if(anotherAssessmentBtn) anotherAssessmentBtn.onclick = ()=>{ location.href = 'https://bespokenenglish.com/assessments/'; };
 }
 
 (async function init(){
