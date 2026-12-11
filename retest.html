@@ -619,6 +619,38 @@ const SUPABASE_ANON_KEY = 'sb_publishable_0x-TxeUzQaB1_rsP7bnrRw_jBR9icOD';
 const LOGIN_URL = 'https://bespokenesl-a11y.github.io/bespoken-training/';
 const STORAGE_KEY = 'bt-session';
 
+// "Return to your training" goes back to the student's "Your training" page.
+// Same session handoff as the links into this page: tokens travel in the URL
+// fragment (#bt_access_token / #bt_refresh_token), and only to these hosts
+// (kept in step with ALLOWED_RETURN_HOSTS in bespoken-training/index.html).
+const TRAINING_URL = 'https://bespokenesl-a11y.github.io/bespoken-training/index.html';
+const ALLOWED_RETURN_HOSTS = [
+  'bespokenenglish.com',
+  'www.bespokenenglish.com',
+  'bespokenesl-a11y.github.io',
+  'ephemeral-cranachan-fb33bc.netlify.app',
+  'bespokenesl-a11ynetifyapp.netlify.app'
+];
+function isAllowedReturnTo(value){
+  try{
+    const u = new URL(value, location.href);
+    return u.protocol === 'https:' && ALLOWED_RETURN_HOSTS.indexOf(u.hostname) !== -1;
+  }catch(e){ return false; }
+}
+function goToTraining(){
+  if (!isAllowedReturnTo(TRAINING_URL)) return;
+  const url = new URL(TRAINING_URL);
+  const s = loadSession();
+  if (s && s.access_token){
+    url.hash = 'bt_access_token=' + encodeURIComponent(s.access_token) +
+      '&bt_refresh_token=' + encodeURIComponent(s.refresh_token || '');
+  }
+  location.href = url.toString();
+}
+function returnButtonHTML(cls){
+  return '<button class="' + (cls || 'btn-accent') + ' return-training">Return to your training</button>';
+}
+
 function loadSession(){
   try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); }
   catch(e){ return null; }
@@ -660,11 +692,11 @@ function loadingHTML(){
 
 function accountErrorHTML(){
   const returnTo = encodeURIComponent(location.href.split('#')[0]);
-  return '<div class="test-card test-start"><h2>We could not verify your account</h2><p>Your sign-in may have expired. Please sign in again.</p><div class="result-actions"><a class="btn-accent" href="' + LOGIN_URL + '?return_to=' + returnTo + '">Sign in again</a></div></div>';
+  return '<div class="test-card test-start"><h2>We could not verify your account</h2><p>Your sign-in may have expired. Please sign in again.</p><div class="result-actions"><a class="btn-accent" href="' + LOGIN_URL + '?return_to=' + returnTo + '">Sign in again</a>' + returnButtonHTML('btn-ghost') + '</div></div>';
 }
 
 function noRoundHTML(){
-  return '<div class="test-card test-start"><h2>Nothing to check right now</h2><p>You do not have an open training round waiting for a check-in. Reach out to your instructor if you think that is wrong.</p></div>';
+  return '<div class="test-card test-start"><h2>Nothing to check right now</h2><p>You do not have an open training round waiting for a check-in. If you just finished one, it is already saved. Reach out to your instructor if you think something is missing.</p><div class="result-actions">' + returnButtonHTML() + '</div></div>';
 }
 
 function categoryPickerHTML(){
@@ -702,8 +734,10 @@ function doneHTML(){
   const saveNote = state.group.isDemo
     ? '<p style="color:var(--ink-dim);font-size:12.5px;">Demo round — nothing was saved.</p>'
     : (state.saveError
-      ? '<p style="color:var(--bad);">Your answers were scored, but saving failed (' + escHtml(state.saveError) + '). Please let your instructor know.</p>'
-      : '<p style="color:var(--ink-dim);font-size:12.5px;">Saved. Your instructor will see this and follow up.</p>');
+      ? '<p style="color:var(--bad);">Your answers were scored, but saving failed (' + escHtml(state.saveError) + '). Please stay on this page and try saving again. If it keeps failing, let your instructor know.</p>' +
+        '<div class="result-actions"><button class="btn-accent" id="retry-save">Try saving again</button></div>'
+      : '<p style="color:var(--ink-dim);font-size:12.5px;">Saved. Your instructor will see this and follow up.</p>' +
+        '<div class="result-actions" style="margin-top:14px;">' + returnButtonHTML() + '</div>');
   return '<div class="test-card">' +
     '<div class="q-prompt">' + (state.group.isDemo ? 'Demo round' : ('Round ' + state.group.round_number)) + ' results</div>' +
     '<div class="big-pct">' + state.pct + '%</div>' +
@@ -805,6 +839,10 @@ function wire(){
   };
   const skipBtn = document.getElementById('sentence-skip');
   if (skipBtn) skipBtn.onclick = function(){ handleSentenceOutcome('', true); };
+
+  root.querySelectorAll('.return-training').forEach(function(b){ b.onclick = goToTraining; });
+  const retryBtn = document.getElementById('retry-save');
+  if (retryBtn) retryBtn.onclick = saveRound;
 }
 
 function findWordEntry(category, word){
@@ -1000,12 +1038,23 @@ async function finishRound(){
   state.pct = updatedWords.length ? Math.round((correctCount / updatedWords.length) * 1000) / 10 : 0;
   state.masteredCount = correctCount;
 
+  state.updatedWords = updatedWords;
+
   if (state.group.isDemo){
     state.phase = 'done';
     render();
     return;
   }
+  await saveRound();
+}
 
+// Saves the scored round. Also used by "Try saving again" after a failed save,
+// with the same words and score; nothing is re-scored.
+async function saveRound(){
+  const updatedWords = state.updatedWords;
+  state.saveError = null;
+  state.phase = 'saving';
+  render();
   try{
     const missed = await loadPreTestMissedForCategory(currentUser.id, state.group.category);
     const otherRounds = await loadAllRoundsForCategory(currentUser.id, state.group.category);
@@ -1026,13 +1075,18 @@ async function finishRound(){
         apikey: SUPABASE_ANON_KEY,
         Authorization: 'Bearer ' + userSession.access_token,
         'Content-Type': 'application/json',
-        Prefer: 'return=minimal'
+        Prefer: 'return=representation'
       },
       body: JSON.stringify(patchBody)
     });
     if(!res.ok){
       const t = await res.text().catch(function(){ return ''; });
       throw new Error('Save failed (' + res.status + '): ' + t);
+    }
+    // A save the database quietly skipped comes back as an empty list.
+    const saved = await res.json().catch(function(){ return null; });
+    if(!Array.isArray(saved) || !saved.length){
+      throw new Error('Save failed: the round was not updated');
     }
   }catch(e){
     state.saveError = e.message;
