@@ -194,6 +194,7 @@ h1{
   <div class="footer-note">Your results are saved under the username you choose here — use the same one when you enroll.</div>
 </div>
 
+<script src="student-session.js"></script>
 <script>
 const DATA = {
   sat: {label:"SAT", color:"#e3a857", words:[
@@ -725,22 +726,27 @@ function loadSession(){
   catch(e){ return null; }
 }
 
+// Renews the session when the access token expires; see student-session.js.
+const authFetch = StudentSession.createAuthFetch({ url: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY, storageKey: STORAGE_KEY });
+// A scored pre-test that has not been saved yet, kept until it saves.
+const PENDING_KEY = 'bt-pending-placement-test';
+
+function signInAgainURL(){
+  return `${LOGIN_URL}?return_to=${encodeURIComponent(location.href.split('#')[0])}`;
+}
+
 let currentUser = null; // { id, email, fullName } - populated by loadCurrentUser() before first render
 
 async function loadCurrentUser(){
   const session = loadSession();
   if(!session || !session.access_token) return null;
   try{
-    const res = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}` }
-    });
+    const res = await authFetch('/auth/v1/user');
     if(!res.ok) return null;
     const user = await res.json();
     let fullName = '';
     try{
-      const pRes = await fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(user.id)}&select=full_name`, {
-        headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}` }
-      });
+      const pRes = await authFetch(`/rest/v1/profiles?id=eq.${encodeURIComponent(user.id)}&select=full_name`);
       if(pRes.ok){ const rows = await pRes.json(); fullName = (rows[0] && rows[0].full_name) || ''; }
     }catch(e){ /* non-fatal, fall back to email below */ }
     return { id: user.id, email: user.email, fullName: fullName };
@@ -845,54 +851,38 @@ function speak(text, btn){
 }
 
 /* ---------- backend calls ---------- */
-async function refreshSession(){
-  // Access tokens last about an hour; a long test can outlast one.
-  const s = loadSession();
-  if(!s || !s.refresh_token) return null;
-  try{
-    const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
-      method: 'POST',
-      headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refresh_token: s.refresh_token })
-    });
-    if(!res.ok) return null;
-    const data = await res.json();
-    const next = Object.assign({}, s, {
-      access_token: data.access_token, refresh_token: data.refresh_token,
-      expires_in: data.expires_in, issued_at: Date.now()
-    });
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-    return next;
-  }catch(e){ return null; }
-}
-
 async function saveResultsToBackend(userId, username, testType, results){
   if(!BACKEND_CONFIGURED) throw new Error('Backend not configured yet');
   // Saved with the signed-in student's own token: RLS only lets a student
-  // insert their own row with test_type 'pre'.
-  const post = (token)=> fetch(`${SUPABASE_URL}/rest/v1/placement_results`, {
+  // insert their own row with test_type 'pre'. authFetch renews an expired
+  // session first; if it can't, it throws with err.sessionExpired set.
+  const res = await authFetch('/rest/v1/placement_results', {
     method: 'POST',
-    headers: {
-      apikey: SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      Prefer: 'return=representation'
-    },
+    headers: { Prefer: 'return=representation' },
     body: JSON.stringify([{ username, user_id: userId, test_type: testType, results }])
   });
-  let session = loadSession();
-  if(!session || !session.access_token) throw new Error('Your sign-in has expired. Please sign in again.');
-  let res = await post(session.access_token);
-  if(res.status === 401){
-    session = await refreshSession();
-    if(!session) throw new Error('Your sign-in has expired. Please sign in again, then press Retry save.');
-    res = await post(session.access_token);
-  }
   if(!res.ok){
     const text = await res.text().catch(()=> '');
     throw new Error(`Save failed (${res.status}): ${text}`);
   }
   return res.json();
+}
+
+// Saves the scored test, keeping a copy until it is saved so that signing in
+// again (after an expired session) cannot lose it.
+async function saveScoredTest(){
+  StudentSession.pending.put(PENDING_KEY, currentUser.id, {
+    username: state.username, testType: state.testType, results: state.results, selectedCats: state.selectedCats
+  });
+  state.saveError = null;
+  state.sessionExpired = false;
+  try{
+    await saveResultsToBackend(currentUser.id, state.username, state.testType, state.results);
+    StudentSession.pending.clear(PENDING_KEY);
+  }catch(e){
+    state.saveError = e.message;
+    state.sessionExpired = !!e.sessionExpired;
+  }
 }
 
 async function requestSubscription(){
@@ -902,21 +892,12 @@ async function requestSubscription(){
   try{
     if(!BACKEND_CONFIGURED) throw new Error('Backend not configured yet');
     if(!currentUser) throw new Error('Not signed in');
-    const session = loadSession();
-    if(!session || !session.access_token) throw new Error('Not signed in');
-    const checkRes = await fetch(`${SUPABASE_URL}/rest/v1/subscription_requests?user_id=eq.${encodeURIComponent(currentUser.id)}&track=eq.vocabulary&status=in.(pending,invoiced)&select=id`, {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}` }
-    });
+    const checkRes = await authFetch(`/rest/v1/subscription_requests?user_id=eq.${encodeURIComponent(currentUser.id)}&track=eq.vocabulary&status=in.(pending,invoiced)&select=id`);
     const existing = checkRes.ok ? await checkRes.json() : [];
     if(!existing || !existing.length){
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/subscription_requests`, {
+      const res = await authFetch('/rest/v1/subscription_requests', {
         method: 'POST',
-        headers: {
-          apikey: SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${session.access_token}`,
-          'Content-Type': 'application/json',
-          Prefer: 'return=minimal'
-        },
+        headers: { Prefer: 'return=minimal' },
         body: JSON.stringify([{ user_id: currentUser.id, email: currentUser.email, full_name: currentUser.fullName, track: 'vocabulary' }])
       });
       if(!res.ok){
@@ -986,12 +967,7 @@ async function finishTest(){
   state.phase = 'saving';
   state.saveError = null;
   render();
-  try{
-    await saveResultsToBackend(currentUser.id, state.username, state.testType, results);
-    state.saveError = null;
-  }catch(e){
-    state.saveError = e.message;
-  }
+  await saveScoredTest();
   state.phase = 'done';
   render();
 }
@@ -999,11 +975,7 @@ async function finishTest(){
 async function retrySave(){
   state.saveError = null;
   render();
-  try{
-    await saveResultsToBackend(currentUser.id, state.username, state.testType, state.results);
-  }catch(e){
-    state.saveError = e.message;
-  }
+  await saveScoredTest();
   render();
 }
 
@@ -1098,7 +1070,9 @@ function doneHTML(){
   const recommendation = belowThreshold.length
     ? `Focus your study time on: <strong>${belowThreshold.map(c=>DATA[c].label).join(', ')}</strong>. ${belowThreshold.length===1?'This track scored':'These tracks scored'} below the ${PLACEMENT_THRESHOLD}% threshold, so training there is required. The rest are optional — but any words you missed in them will still be waiting in Training to clean up.`
     : `All ${testedCats.length} track${testedCats.length===1?'':'s'} you tested cleared the ${PLACEMENT_THRESHOLD}% threshold, so training is optional everywhere. Any words you missed will still be there in Training if you want to polish them up.`;
-  const saveStatusHTML = state.saveError
+  const saveStatusHTML = state.sessionExpired
+    ? `<div class="fb-bad">${escHtml(StudentSession.EXPIRED_MESSAGE)} Your results are kept on this device and will be saved as soon as you are back.<div class="result-actions" style="margin-top:10px;"><button class="btn-accent" id="sign-in-again">Sign in again</button></div></div>`
+    : state.saveError
     ? `<div class="fb-bad">Your results were scored, but saving them failed (${escHtml(state.saveError)}). <button class="btn-ghost" id="retry-save" style="margin-left:6px;">Retry save</button></div>`
     : (BACKEND_CONFIGURED ? `<div class="fb-ok">✓ Saved to your Bespoken English account (${escHtml((currentUser && currentUser.email) || '')}).</div>` : '');
   return `<div class="test-card" style="margin-bottom:20px;">
@@ -1157,6 +1131,8 @@ function wire(){
 
   const retryBtn = document.getElementById('retry-save');
   if(retryBtn) retryBtn.onclick = retrySave;
+  const signInBtn = document.getElementById('sign-in-again');
+  if(signInBtn) signInBtn.onclick = ()=>{ location.href = signInAgainURL(); };
   const beginTrainingBtn = document.getElementById('begin-training-btn');
   if(beginTrainingBtn) beginTrainingBtn.onclick = requestSubscription;
   const anotherAssessmentBtn = document.getElementById('another-assessment-btn');
@@ -1172,6 +1148,20 @@ function wire(){
     return;
   }
   state.username = currentUser.fullName ? currentUser.fullName.split(' ')[0] : (currentUser.email || 'there').split('@')[0];
+  // A test scored earlier but not saved (e.g. the session expired): send it now.
+  const kept = StudentSession.pending.get(PENDING_KEY, currentUser.id);
+  if(kept){
+    state.username = kept.username || state.username;
+    state.testType = kept.testType || state.testType;
+    state.results = kept.results;
+    state.selectedCats = kept.selectedCats;
+    state.phase = 'saving';
+    render();
+    await saveScoredTest();
+    state.phase = 'done';
+    render();
+    return;
+  }
   state.phase = 'intro';
   render();
 })();

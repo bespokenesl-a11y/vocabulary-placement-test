@@ -97,6 +97,7 @@ h1{font-family:'Fraunces',Georgia,serif;font-weight:600;font-size:clamp(24px,5vw
   <div class="footer-note">Bespoken English &mdash; Education made just for you.</div>
 </div>
 
+<script src="student-session.js"></script>
 <script>
 const DATA = {
   sat: {label:"SAT", color:"#e3a857", words:[
@@ -656,6 +657,15 @@ function loadSession(){
   catch(e){ return null; }
 }
 
+// Renews the session when the access token expires; see student-session.js.
+const authFetch = StudentSession.createAuthFetch({ url: SUPABASE_URL, anonKey: SUPABASE_ANON_KEY, storageKey: STORAGE_KEY });
+// A scored round that has not been saved yet, kept until it saves.
+const PENDING_KEY = 'bt-pending-training-round';
+
+function signInAgainURL(){
+  return LOGIN_URL + '?return_to=' + encodeURIComponent(location.href.split('#')[0]);
+}
+
 function escHtml(s){
   return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
@@ -733,7 +743,10 @@ function doneHTML(){
     : '<p>Not quite at 90% this round — training is just practice, so no worries. Anything still missed will come back around in a future round.</p>';
   const saveNote = state.group.isDemo
     ? '<p style="color:var(--ink-dim);font-size:12.5px;">Demo round — nothing was saved.</p>'
-    : (state.saveError
+    : (state.sessionExpired
+      ? '<p style="color:var(--bad);">' + escHtml(StudentSession.EXPIRED_MESSAGE) + ' Your results are kept on this device and will be saved as soon as you are back.</p>' +
+        '<div class="result-actions"><a class="btn-accent" href="' + signInAgainURL() + '">Sign in again</a></div>'
+      : state.saveError
       ? '<p style="color:var(--bad);">Your answers were scored, but saving failed (' + escHtml(state.saveError) + '). Please stay on this page and try saving again. If it keeps failing, let your instructor know.</p>' +
         '<div class="result-actions"><button class="btn-accent" id="retry-save">Try saving again</button></div>'
       : '<p style="color:var(--ink-dim);font-size:12.5px;">Saved. Your instructor will see this and follow up.</p>' +
@@ -971,9 +984,7 @@ async function loadCurrentUser(){
   if(!session || !session.access_token) return null;
   userSession = session;
   try{
-    const res = await fetch(SUPABASE_URL + '/auth/v1/user', {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + session.access_token }
-    });
+    const res = await authFetch('/auth/v1/user');
     if(!res.ok) return null;
     const user = await res.json();
     return { id: user.id, email: user.email };
@@ -982,10 +993,8 @@ async function loadCurrentUser(){
 
 async function loadTrainerStatus(userId){
   try{
-    const url = SUPABASE_URL + '/rest/v1/profiles?id=eq.' + encodeURIComponent(userId) + '&select=is_trainer,trainer_frozen';
-    const res = await fetch(url, {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + userSession.access_token }
-    });
+    const url = '/rest/v1/profiles?id=eq.' + encodeURIComponent(userId) + '&select=is_trainer,trainer_frozen';
+    const res = await authFetch(url);
     if(!res.ok) return false;
     const rows = await res.json();
     const p = rows[0];
@@ -995,10 +1004,8 @@ async function loadTrainerStatus(userId){
 
 async function loadOpenGroups(userId){
   try{
-    const url = SUPABASE_URL + '/rest/v1/vocab_training_groups?user_id=eq.' + encodeURIComponent(userId) + '&status=eq.assigned&order=category.asc,round_number.asc';
-    const res = await fetch(url, {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + userSession.access_token }
-    });
+    const url = '/rest/v1/vocab_training_groups?user_id=eq.' + encodeURIComponent(userId) + '&status=eq.assigned&order=category.asc,round_number.asc';
+    const res = await authFetch(url);
     if(!res.ok) return [];
     return await res.json();
   }catch(e){ return []; }
@@ -1006,26 +1013,22 @@ async function loadOpenGroups(userId){
 
 async function loadPreTestMissedForCategory(userId, category){
   try{
-    const url = SUPABASE_URL + '/rest/v1/placement_results?user_id=eq.' + encodeURIComponent(userId) + '&test_type=eq.pre&select=results&order=created_at.asc&limit=1'; // baseline = EARLIEST pre-test
-    const res = await fetch(url, {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + userSession.access_token }
-    });
+    const url = '/rest/v1/placement_results?user_id=eq.' + encodeURIComponent(userId) + '&test_type=eq.pre&select=results&order=created_at.asc&limit=1'; // baseline = EARLIEST pre-test
+    const res = await authFetch(url);
     if(!res.ok) return [];
     const rows = await res.json();
     const row = rows[0];
     return (row && row.results && row.results[category] && row.results[category].missed) || [];
-  }catch(e){ return []; }
+  }catch(e){ if (e.sessionExpired) throw e; return []; }
 }
 
 async function loadAllRoundsForCategory(userId, category){
   try{
-    const url = SUPABASE_URL + '/rest/v1/vocab_training_groups?user_id=eq.' + encodeURIComponent(userId) + '&category=eq.' + encodeURIComponent(category) + '&select=id,words,status';
-    const res = await fetch(url, {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: 'Bearer ' + userSession.access_token }
-    });
+    const url = '/rest/v1/vocab_training_groups?user_id=eq.' + encodeURIComponent(userId) + '&category=eq.' + encodeURIComponent(category) + '&select=id,words,status';
+    const res = await authFetch(url);
     if(!res.ok) return [];
     return await res.json();
-  }catch(e){ return []; }
+  }catch(e){ if (e.sessionExpired) throw e; return []; }
 }
 
 async function finishRound(){
@@ -1053,8 +1056,14 @@ async function finishRound(){
 async function saveRound(){
   const updatedWords = state.updatedWords;
   state.saveError = null;
+  state.sessionExpired = false;
   state.phase = 'saving';
   render();
+  // Keep the scored round until it is saved, so signing in again cannot lose it.
+  StudentSession.pending.put(PENDING_KEY, currentUser.id, {
+    group: { id: state.group.id, category: state.group.category, round_number: state.group.round_number, words: state.group.words },
+    results: state.results, updatedWords: updatedWords, pct: state.pct, masteredCount: state.masteredCount
+  });
   try{
     const missed = await loadPreTestMissedForCategory(currentUser.id, state.group.category);
     const otherRounds = await loadAllRoundsForCategory(currentUser.id, state.group.category);
@@ -1069,14 +1078,9 @@ async function saveRound(){
     const patchBody = { words: updatedWords, status: newStatus, completed_at: new Date().toISOString(), notes: 'Training pct: ' + state.pct + '%' };
     if (newStatus === 'ready_for_post_test') patchBody.ready_at = new Date().toISOString();
 
-    const res = await fetch(SUPABASE_URL + '/rest/v1/vocab_training_groups?id=eq.' + encodeURIComponent(state.group.id), {
+    const res = await authFetch('/rest/v1/vocab_training_groups?id=eq.' + encodeURIComponent(state.group.id), {
       method: 'PATCH',
-      headers: {
-        apikey: SUPABASE_ANON_KEY,
-        Authorization: 'Bearer ' + userSession.access_token,
-        'Content-Type': 'application/json',
-        Prefer: 'return=representation'
-      },
+      headers: { Prefer: 'return=representation' },
       body: JSON.stringify(patchBody)
     });
     if(!res.ok){
@@ -1088,8 +1092,10 @@ async function saveRound(){
     if(!Array.isArray(saved) || !saved.length){
       throw new Error('Save failed: the round was not updated');
     }
+    StudentSession.pending.clear(PENDING_KEY);
   }catch(e){
     state.saveError = e.message;
+    state.sessionExpired = !!e.sessionExpired;
   }
   state.phase = 'done';
   render();
@@ -1109,6 +1115,17 @@ async function init(){
   if(!currentUser){
     state.phase = 'account-error';
     render();
+    return;
+  }
+  // A round scored earlier but not saved (e.g. the session expired): send it now.
+  const kept = StudentSession.pending.get(PENDING_KEY, currentUser.id);
+  if (kept){
+    state.group = kept.group;
+    state.results = kept.results;
+    state.updatedWords = kept.updatedWords;
+    state.pct = kept.pct;
+    state.masteredCount = kept.masteredCount;
+    await saveRound();
     return;
   }
   const groups = await loadOpenGroups(currentUser.id);
