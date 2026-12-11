@@ -747,19 +747,6 @@ async function loadCurrentUser(){
   }catch(e){ return null; }
 }
 
-async function determineTestType(userId){
-  // First-ever full placement diagnostic for this account is 'pre'; any
-  // retake through this same app after that is a full 'post' retest.
-  try{
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/placement_results?user_id=eq.${encodeURIComponent(userId)}&test_type=eq.pre&select=id&limit=1`, {
-      headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` }
-    });
-    if(!res.ok) return 'pre';
-    const rows = await res.json();
-    return (rows && rows.length) ? 'post' : 'pre';
-  }catch(e){ return 'pre'; }
-}
-
 const SPEAKER_ICON = '<svg viewBox="0 0 24 24"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-.77-3.29-2-4.34v8.67c1.23-1.05 2-2.56 2-4.33zM14 3.23v2.06c2.89 1.2 5 4.03 5 7.71s-2.11 6.51-5 7.71v2.06c4.01-1.14 7-4.82 7-9.77s-2.99-8.63-7-9.77z"/></svg>';
 
 const CATS = ["sat","gre","med","con","fin"];
@@ -771,7 +758,10 @@ const TOTAL_QUESTIONS = 100; // fixed total, split evenly across whichever categ
 let state = {
   phase: 'loading', // loading | account-error | intro | running | saving | done
   username: '',
-  testType: null, // 'pre' | 'post' - decided once, right before the first save attempt
+  // Every attempt on this page is saved as a 'pre' test. A student's baseline is
+  // their EARLIEST 'pre' row; retakes never count as progress. Only an admin
+  // records a 'post' test (admin.html).
+  testType: 'pre',
   selectedCats: CORE_CATS.slice(), // SAT + GRE on by default; optional tracks can be added on the intro screen
   questions: [], answers: [], qIndex: 0,
   results: null,
@@ -855,18 +845,49 @@ function speak(text, btn){
 }
 
 /* ---------- backend calls ---------- */
+async function refreshSession(){
+  // Access tokens last about an hour; a long test can outlast one.
+  const s = loadSession();
+  if(!s || !s.refresh_token) return null;
+  try{
+    const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+      method: 'POST',
+      headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: s.refresh_token })
+    });
+    if(!res.ok) return null;
+    const data = await res.json();
+    const next = Object.assign({}, s, {
+      access_token: data.access_token, refresh_token: data.refresh_token,
+      expires_in: data.expires_in, issued_at: Date.now()
+    });
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    return next;
+  }catch(e){ return null; }
+}
+
 async function saveResultsToBackend(userId, username, testType, results){
   if(!BACKEND_CONFIGURED) throw new Error('Backend not configured yet');
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/placement_results`, {
+  // Saved with the signed-in student's own token: RLS only lets a student
+  // insert their own row with test_type 'pre'.
+  const post = (token)=> fetch(`${SUPABASE_URL}/rest/v1/placement_results`, {
     method: 'POST',
     headers: {
       apikey: SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+      Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json',
       Prefer: 'return=representation'
     },
     body: JSON.stringify([{ username, user_id: userId, test_type: testType, results }])
   });
+  let session = loadSession();
+  if(!session || !session.access_token) throw new Error('Your sign-in has expired. Please sign in again.');
+  let res = await post(session.access_token);
+  if(res.status === 401){
+    session = await refreshSession();
+    if(!session) throw new Error('Your sign-in has expired. Please sign in again, then press Retry save.');
+    res = await post(session.access_token);
+  }
   if(!res.ok){
     const text = await res.text().catch(()=> '');
     throw new Error(`Save failed (${res.status}): ${text}`);
@@ -966,7 +987,6 @@ async function finishTest(){
   state.saveError = null;
   render();
   try{
-    state.testType = await determineTestType(currentUser.id);
     await saveResultsToBackend(currentUser.id, state.username, state.testType, results);
     state.saveError = null;
   }catch(e){
