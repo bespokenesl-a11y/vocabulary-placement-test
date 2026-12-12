@@ -723,7 +723,7 @@ function introHTML(){
   const heading = state.group.isDemo ? ('Demo round (' + catLabel + ')') : (catLabel + ' — round ' + state.group.round_number);
   const desc = state.group.isDemo
     ? (n + ' sample words, so you can walk a student through what a training round looks like. Nothing here gets saved.')
-    : (n + ' words from your pre-test. For each word you\'ll get four quick steps — a synonym check, a definition match, a fill-in-the-blank, and finally writing your own sentence. If you miss or skip the sentence step, that word comes back around once more before you\'re done.');
+    : (n + ' words from your pre-test, in small groups. Each word gets four quick steps — a synonym check, a definition match, a fill-in-the-blank, and writing your own sentence — and you\'ll do each step for every word in the group before moving on, so you keep coming back to each word. If you miss or skip a sentence, that word comes around once more at the end of its group.');
   return '<div class="test-card test-start"><h2>' + heading + '</h2><p>' + desc + '</p><div class="result-actions"><button class="btn-accent" id="start-check">Start</button></div></div>';
 }
 
@@ -760,14 +760,26 @@ function doneHTML(){
     '</div>';
 }
 
+// "Group 1 of 3 · Step 3 of 4 — Fill in the blank" and a bar for the whole
+// round (it never moves backwards when a second pass is added).
+const STEP_LABELS = ['Synonym in context', 'Match the definition', 'Fill in the blank', 'Use it in a sentence'];
+function progressHTML(item){
+  const groupPart = state.groups.length > 1 ? 'Group ' + (item.group + 1) + ' of ' + state.groups.length + ' · ' : '';
+  const stepPart = item.review ? 'Quick review' : ('Step ' + (item.step + 1) + ' of 4');
+  const pct = Math.max(state.progressMax || 0, Math.round(100 * state.qi / state.queue.length));
+  state.progressMax = pct;
+  return '<div class="q-progress">' + escHtml(groupPart + stepPart + ' — ' + STEP_LABELS[item.step]) + '</div>' +
+    '<div class="q-progress-bar"><div class="q-progress-fill" style="width:' + pct + '%;"></div></div>';
+}
+
 function mcStepHTML(){
   const item = state.queue[state.qi];
   const q = state.currentQuestion;
   const chosen = state.mcChosen;
   const locked = chosen !== null;
-  const stepLabels = ['Synonym in context','Match the definition','Fill in the blank'];
-  const pct = Math.round((item.step / 4) * 100);
-  const passNote = item.pass === 2 ? '<div class="q-cat" style="color:var(--bad);">One more time on this word</div>' : '';
+  const passNote = item.review
+    ? '<div class="q-cat">A quick look back at another word from this group</div>'
+    : (item.pass === 2 ? '<div class="q-cat" style="color:var(--bad);">One more time on this word</div>' : '');
   let optsHtml = '';
   q.options.forEach(function(opt, i){
     let cls = 'q-option';
@@ -787,8 +799,7 @@ function mcStepHTML(){
     promptLine = '<div class="q-word" style="font-size:16px;font-weight:400;">' + escHtml(q.sentence) + '</div><div class="q-cat">Which word belongs in the blank?</div>';
   }
   return '<div class="test-card">' +
-    '<div class="q-progress">STEP ' + (item.step + 1) + ' OF 4 — ' + escHtml(stepLabels[item.step]) + '</div>' +
-    '<div class="q-progress-bar"><div class="q-progress-fill" style="width:' + pct + '%;"></div></div>' +
+    progressHTML(item) +
     passNote +
     promptLine +
     '<div class="q-options">' + optsHtml + '</div>' +
@@ -801,8 +812,7 @@ function sentenceStepHTML(){
   const entry = item.entry;
   const passNote = item.pass === 2 ? '<div class="q-cat" style="color:var(--bad);">Last step for this word</div>' : '';
   return '<div class="test-card">' +
-    '<div class="q-progress">STEP 4 OF 4 — Use it in a sentence</div>' +
-    '<div class="q-progress-bar"><div class="q-progress-fill" style="width:75%;"></div></div>' +
+    progressHTML(item) +
     passNote +
     '<div class="q-word">' + escHtml(entry[0]) + '</div>' +
     '<div class="q-ipa">' + escHtml(entry[1]) + '</div>' +
@@ -1041,15 +1051,132 @@ function selectMCOption(i){
   render();
 }
 
-function advanceStep(){
-  const item = state.queue[state.qi];
-  item.step++;
+// ---- round order: words are interleaved so each one has to be recalled again ----
+// Words go in groups of 4 (a last group of 1 joins the one before, so the
+// last group has 2 to 5). Within a group, each step is done for every word
+// before the next step: all synonyms, then all definitions, then all
+// fill-in-the-blanks, then all sentences. The word order is reshuffled for
+// each step, and the same word is never asked twice in a row.
+
+function splitIntoGroups(words){
+  const groups = [];
+  for (let i = 0; i < words.length; i += 4) groups.push(words.slice(i, i + 4));
+  if (groups.length > 1 && groups[groups.length - 1].length === 1){
+    groups[groups.length - 2] = groups[groups.length - 2].concat(groups.pop());
+  }
+  return groups;
+}
+
+// Shuffled copy of words whose first word is not `avoid` (when that's possible).
+function shuffleAvoidingFirst(words, avoid){
+  const out = shuffleArray(words);
+  if (out.length > 1 && out[0] === avoid){
+    const j = 1 + Math.floor(Math.random() * (out.length - 1));
+    const t = out[0]; out[0] = out[j]; out[j] = t;
+  }
+  return out;
+}
+
+// One pass over a group's words, step by step. hasFillBlank(word) says
+// whether step 3 can be shown for that word. Returns [{word, step}], step 0-3.
+function planStepByStep(words, prevLast, hasFillBlank){
+  const plan = [];
+  let last = prevLast;
+  for (let step = 0; step < 4; step++){
+    let stepWords = step === 2 ? words.filter(hasFillBlank) : words.slice();
+    // Practice-only step: skip it rather than ask the same word twice in a row
+    // (only possible when one word in the group has no fill-in-the-blank).
+    if (step === 2 && words.length > 1 && stepWords.length === 1 && stepWords[0] === last) stepWords = [];
+    shuffleAvoidingFirst(stepWords, last).forEach(function(w){ plan.push({ word: w, step: step }); });
+    if (plan.length) last = plan[plan.length - 1].word;
+  }
+  return plan;
+}
+
+// A second pass for a single word: another word from the group gets a quick
+// review question between its steps, so it is never asked twice in a row.
+function planSingleSecondPass(word, others, prevLast, hasFillBlank){
+  const plan = [];
+  const pool = shuffleArray(others);
+  let k = 0;
+  const filler = function(){
+    if (!pool.length) return;
+    plan.push({ word: pool[k % pool.length], step: Math.random() < 0.5 ? 0 : 1, review: true });
+    k++;
+  };
+  if (prevLast === word) filler();
+  [0, 1, 2, 3].forEach(function(step, i){
+    if (step === 2 && !hasFillBlank(word)) return;
+    if (plan.length && plan[plan.length - 1].word === word) filler();
+    plan.push({ word: word, step: step });
+  });
+  return plan;
+}
+
+// The second pass for a group: every word that missed or skipped its
+// sentence goes through all four steps once more, interleaved the same way.
+function planSecondPass(retryWords, groupWords, prevLast, hasFillBlank){
+  if (retryWords.length >= 2) return planStepByStep(shuffleArray(retryWords), prevLast, hasFillBlank);
+  if (retryWords.length === 1){
+    const others = groupWords.filter(function(w){ return w !== retryWords[0]; });
+    return planSingleSecondPass(retryWords[0], others, prevLast, hasFillBlank);
+  }
+  return [];
+}
+
+// First-pass plan for the whole round: [{word, step, group}] with the
+// group's last sentence marked, which is where its second pass is added.
+function planRound(words, hasFillBlank){
+  const groups = splitIntoGroups(words);
+  const plan = [];
+  let last = null;
+  groups.forEach(function(g, gi){
+    const items = planStepByStep(shuffleArray(g), last, hasFillBlank);
+    items.forEach(function(it){ it.group = gi; });
+    items[items.length - 1].endsGroupPass = true;
+    plan.push.apply(plan, items);
+    last = items[items.length - 1].word;
+  });
+  return { groups: groups, plan: plan };
+}
+
+function hasFillBlankFor(word){
+  const entry = findWordEntry(state.group.category, word);
+  return !!(entry && buildFillBlankQuestion(entry, DATA[state.group.category].words, (state.group.words||[]).map(function(w){ return w.word; })));
+}
+
+function toQueueItem(p, pass, group){
+  return { word: p.word, entry: findWordEntry(state.group.category, p.word), step: p.step, pass: pass,
+           group: group, review: !!p.review, endsGroupPass: !!p.endsGroupPass };
+}
+
+// After a group's first pass, add its second pass right behind it.
+function queueSecondPass(item){
+  const groupWords = state.groups[item.group];
+  const retry = groupWords.filter(function(w){ return state.needsSecondPass[w]; });
+  const plan = planSecondPass(retry, groupWords, item.word, hasFillBlankFor);
+  const items = plan.map(function(p){ return toQueueItem(p, 2, item.group); });
+  state.queue.splice.apply(state.queue, [state.qi + 1, 0].concat(items));
+}
+
+// Moves to the next question, skipping any that can't be shown.
+function goToNext(){
+  state.qi++;
   state.mcChosen = null;
-  state.currentQuestion = item.step <= 2 ? buildStepQuestion(item) : null;
-  // No fill-in-the-blank question for this word (it would have no blank):
-  // skip that step. Steps 1-3 are practice and never change the outcome.
-  if (item.step === 2 && !state.currentQuestion){ item.step = 3; }
+  while (state.qi < state.queue.length){
+    const next = state.queue[state.qi];
+    state.currentQuestion = next.step <= 2 ? buildStepQuestion(next) : null;
+    // No fill-in-the-blank question for this word (it would have no blank):
+    // skip it. Steps 1-3 are practice and never change the outcome.
+    if (next.step <= 2 && !state.currentQuestion){ state.qi++; continue; }
+    break;
+  }
+  if (state.qi >= state.queue.length){ finishRound(); return; }
   render();
+}
+
+function advanceStep(){
+  goToNext();
 }
 
 function handleSentenceOutcome(text, skipped){
@@ -1059,32 +1186,29 @@ function handleSentenceOutcome(text, skipped){
     if (passed){
       state.results[item.word] = 'correct';
     } else {
-      state.queue.push({ word: item.word, entry: item.entry, pass: 2, step: 0 });
+      state.needsSecondPass[item.word] = true;
     }
   } else {
     state.results[item.word] = passed ? 'correct' : (skipped ? 'skipped' : 'missed');
   }
-  state.qi++;
-  const next = state.queue[state.qi];
-  if (!next){ finishRound(); return; }
-  state.mcChosen = null;
-  state.currentQuestion = next.step <= 2 ? buildStepQuestion(next) : null;
-  render();
+  if (item.pass === 1 && item.endsGroupPass) queueSecondPass(item);
+  goToNext();
 }
 
 function startQuiz(){
-  state.queue = (state.group.words || []).map(function(w){
-    const entry = findWordEntry(state.group.category, w.word);
-    return entry ? { word: w.word, entry: entry, pass: 1, step: 0 } : null;
-  }).filter(Boolean);
-  state.qi = 0;
+  const words = (state.group.words || []).map(function(w){ return w.word; })
+    .filter(function(w){ return !!findWordEntry(state.group.category, w); });
   state.results = {};
+  state.needsSecondPass = {};
   state.saveError = null;
-  if (!state.queue.length){ state.phase = 'no-round'; render(); return; }
-  state.mcChosen = null;
-  state.currentQuestion = buildStepQuestion(state.queue[0]);
+  state.progressMax = 0;
+  if (!words.length){ state.phase = 'no-round'; render(); return; }
+  const round = planRound(words, hasFillBlankFor);
+  state.groups = round.groups;
+  state.queue = round.plan.map(function(p){ return toQueueItem(p, 1, p.group); });
+  state.qi = -1;
   state.phase = 'running';
-  render();
+  goToNext();
 }
 
 function selectCategoryGroup(id){
