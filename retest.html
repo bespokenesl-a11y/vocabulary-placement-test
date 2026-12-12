@@ -84,6 +84,12 @@ h1{font-family:'Fraunces',Georgia,serif;font-weight:600;font-size:clamp(24px,5vw
 .sentence-input:focus{outline:none;border-color:var(--accent);}
 .btn-ghost{font-family:'IBM Plex Mono',monospace;font-size:12px;padding:10px 16px;border-radius:8px;cursor:pointer;background:transparent;color:var(--ink-dim);border:1px solid var(--line);}
 .btn-ghost:hover{border-color:var(--ink-dim);color:var(--ink);}
+.exit-row{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px 14px;margin-top:18px;padding-top:12px;border-top:1px solid var(--line);}
+.progress-note{flex:1 1 200px;font-size:12px;color:var(--bad);}
+.progress-note:empty{display:none;}
+.btn-link{font-family:'IBM Plex Mono',monospace;font-size:11.5px;background:none;border:none;padding:4px 0;color:var(--ink-dim);cursor:pointer;text-decoration:underline;text-underline-offset:3px;}
+.btn-link:hover{color:var(--ink);}
+.btn-link:disabled{opacity:.5;cursor:default;}
 .category-pick-btn{cursor:pointer;}
 </style>
 
@@ -712,7 +718,8 @@ function noRoundHTML(){
 function categoryPickerHTML(){
   const rows = state.openGroups.map(function(g){
     const label = (DATA[g.category] && DATA[g.category].label) || g.category;
-    return '<button class="q-option category-pick-btn" data-id="' + g.id + '">' + escHtml(label) + ' — round ' + g.round_number + ' (' + (g.words||[]).length + ' words)</button>';
+    const inProgress = savedStateFor(g) ? ' · in progress' : '';
+    return '<button class="q-option category-pick-btn" data-id="' + g.id + '">' + escHtml(label) + ' — round ' + g.round_number + ' (' + (g.words||[]).length + ' words)' + inProgress + '</button>';
   }).join('');
   return '<div class="test-card test-start"><h2>Pick a round to check in on</h2><p>You have more than one open training round right now.</p><div class="q-options">' + rows + '</div></div>';
 }
@@ -724,7 +731,15 @@ function introHTML(){
   const desc = state.group.isDemo
     ? (n + ' sample words, so you can walk a student through what a training round looks like. Nothing here gets saved.')
     : (n + ' words from your pre-test, in small groups. Each word gets four quick steps — a synonym check, a definition match, a fill-in-the-blank, and writing your own sentence — and you\'ll do each step for every word in the group before moving on, so you keep coming back to each word. If you miss or skip a sentence, that word comes around once more at the end of its group.');
-  return '<div class="test-card test-start"><h2>' + heading + '</h2><p>' + desc + '</p><div class="result-actions"><button class="btn-accent" id="start-check">Start</button></div></div>';
+  let actions = '<button class="btn-accent" id="start-check">Start</button>';
+  if (state.resume && state.confirmStartOver){
+    actions = '<p style="margin:0;flex-basis:100%;">Start over? The progress you saved in this round will be cleared.</p>' +
+      '<button class="btn-accent" id="start-over-yes">Yes, start over</button><button class="btn-ghost" id="start-over-no">Cancel</button>';
+  } else if (state.resume){
+    actions = '<button class="btn-accent" id="resume-round">' + escHtml(resumeLabel(state.resume)) + '</button>' +
+      '<button class="btn-ghost" id="start-over">Start this round over</button>';
+  }
+  return '<div class="test-card test-start"><h2>' + heading + '</h2><p>' + desc + '</p><div class="result-actions">' + actions + '</div></div>';
 }
 
 function savingHTML(){
@@ -804,6 +819,7 @@ function mcStepHTML(){
     promptLine +
     '<div class="q-options">' + optsHtml + '</div>' +
     '<button class="q-next" id="q-next-btn" ' + (locked ? '' : 'disabled') + '>Next</button>' +
+    exitRowHTML() +
     '</div>';
 }
 
@@ -821,7 +837,7 @@ function sentenceStepHTML(){
     '<div class="result-actions" style="margin-top:14px;">' +
     '<button class="btn-accent" id="sentence-submit">Submit</button>' +
     '<button class="btn-ghost" id="sentence-skip">Skip this one</button>' +
-    '</div></div>';
+    '</div>' + exitRowHTML() + '</div>';
 }
 
 // The page heading follows the screen: the round while practising, its
@@ -838,6 +854,9 @@ function renderHeading(){
   if ((state.phase === 'intro' || state.phase === 'running') && state.group){
     title = 'Vocabulary training — ' + roundName();
     sub = 'Four quick steps for each word. No penalty for guessing.';
+  } else if (state.phase === 'exited' && state.group){
+    title = 'Vocabulary training — ' + roundName();
+    sub = 'See you next time.';
   } else if ((state.phase === 'saving' || state.phase === 'done') && state.group){
     title = (state.group.isDemo ? 'Demo round' : ('Round ' + state.group.round_number)) + ' results';
     sub = 'Here is how this round went.';
@@ -860,6 +879,7 @@ function render(){
   }
   else if (state.phase === 'saving') root.innerHTML = savingHTML();
   else if (state.phase === 'done') root.innerHTML = doneHTML();
+  else if (state.phase === 'exited') root.innerHTML = exitedHTML();
   wire();
 }
 
@@ -867,6 +887,15 @@ function wire(){
   const root = document.getElementById('root');
   const startBtn = document.getElementById('start-check');
   if (startBtn) startBtn.onclick = startQuiz;
+  const resumeBtn = document.getElementById('resume-round');
+  if (resumeBtn) resumeBtn.onclick = resumeRound;
+  const overBtn = document.getElementById('start-over');
+  if (overBtn) overBtn.onclick = function(){ state.confirmStartOver = true; render(); };
+  const overYes = document.getElementById('start-over-yes');
+  if (overYes) overYes.onclick = startOver;
+  const overNo = document.getElementById('start-over-no');
+  if (overNo) overNo.onclick = function(){ state.confirmStartOver = false; render(); };
+  wireExitRow();
 
   const catBtns = root.querySelectorAll('.category-pick-btn');
   if (catBtns.length) catBtns.forEach(function(b){ b.onclick = function(){ selectCategoryGroup(b.getAttribute('data-id')); }; });
@@ -1049,6 +1078,7 @@ function selectMCOption(i){
   if (state.mcChosen !== null) return;
   state.mcChosen = i;
   render();
+  saveProgress();
 }
 
 // ---- round order: words are interleaved so each one has to be recalled again ----
@@ -1173,6 +1203,7 @@ function goToNext(){
   }
   if (state.qi >= state.queue.length){ finishRound(); return; }
   render();
+  saveProgress();
 }
 
 function advanceStep(){
@@ -1211,8 +1242,221 @@ function startQuiz(){
   goToNext();
 }
 
+// ---- saving a round in progress, so a student can stop and pick it up later ----
+// After every answer the round's progress goes to vocab_training_groups.
+// session_state (with the student's own token) and to a copy on this device.
+// It holds only what is needed to continue: the question order and position,
+// each question's word / step / pass, and the results so far. No correct
+// answers: questions are rebuilt on resume. Words and status, which the admin
+// and trainer pages read, are still written only when the round finishes.
+const PROGRESS_VERSION = 1;
+const PROGRESS_KEY = 'bt-round-progress';
+const TRAINER_URL = 'https://bespokenesl-a11y.github.io/bespoken-training/trainer.html';
+const progress = { lastKey: null, wanted: null, chain: Promise.resolve(true), busy: 0, failed: false, expired: false, leaving: false, exitFailed: false };
+
+function roundWordList(g){
+  return (g.words || []).map(function(w){ return w.word; })
+    .filter(function(w){ return !!findWordEntry(g.category, w); });
+}
+function canSaveProgress(){
+  return !!(state.group && !state.group.isDemo && currentUser && state.queue && state.queue.length);
+}
+function progressSnapshot(){
+  // An option already picked counts as answered: continue from the next question.
+  const qi = Math.min(Math.max(state.qi, 0) + (state.phase === 'running' && state.mcChosen !== null ? 1 : 0), state.queue.length);
+  return {
+    v: PROGRESS_VERSION,
+    roundId: state.group.id,
+    words: roundWordList(state.group).sort(),
+    groups: state.groups,
+    queue: state.queue.map(function(it){
+      const q = { w: it.word, s: it.step, p: it.pass, g: it.group };
+      if (it.review) q.r = 1;
+      if (it.endsGroupPass) q.e = 1;
+      return q;
+    }),
+    qi: qi,
+    results: state.results,
+    retry: Object.keys(state.needsSecondPass || {})
+  };
+}
+function progressPatchPath(){
+  return '/rest/v1/vocab_training_groups?id=eq.' + encodeURIComponent(state.group.id) + '&select=id';
+}
+async function sendLatestProgress(){
+  const w = progress.wanted;
+  if (!w || (w.key === progress.lastKey && !progress.failed)) return !progress.failed;
+  progress.busy++;
+  try{
+    const res = await authFetch(progressPatchPath(), {
+      method: 'PATCH',
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify({ session_state: w.snap })
+    });
+    if (!res.ok) throw new Error('status ' + res.status);
+    const rows = await res.json().catch(function(){ return null; });
+    if (!Array.isArray(rows) || !rows.length) throw new Error('the round was not updated');
+    if (progress.wanted === w) progress.failed = false;
+    progress.lastKey = w.key;
+    progress.expired = false;
+    return true;
+  }catch(e){
+    progress.failed = true;
+    progress.expired = !!e.sessionExpired;
+    return false;
+  }finally{
+    progress.busy--;
+    updateProgressNote();
+  }
+}
+// Saves the current progress (one save at a time, newest wins). Resolves true when saved.
+function saveProgress(){
+  if (!canSaveProgress()) return Promise.resolve(true);
+  const snap = progressSnapshot();
+  const key = JSON.stringify(snap);
+  snap.savedAt = new Date().toISOString();
+  StudentSession.pending.put(PROGRESS_KEY, currentUser.id, snap);
+  if (key === progress.lastKey && !progress.failed) return Promise.resolve(true);
+  progress.wanted = { key: key, snap: snap };
+  progress.chain = progress.chain.then(sendLatestProgress, sendLatestProgress);
+  return progress.chain;
+}
+function hasUnsavedProgress(){
+  if (!canSaveProgress() || state.phase !== 'running' || progress.leaving) return false;
+  const input = document.getElementById('sentence-input');
+  if (input && input.value.trim()) return true;
+  return progress.busy > 0 || progress.failed || JSON.stringify(progressSnapshot()) !== progress.lastKey;
+}
+// Page hidden or closing: keep a copy here and send what we can (keepalive).
+function saveProgressQuietly(){
+  if (!canSaveProgress() || state.phase !== 'running') return;
+  const snap = progressSnapshot();
+  const key = JSON.stringify(snap);
+  snap.savedAt = new Date().toISOString();
+  StudentSession.pending.put(PROGRESS_KEY, currentUser.id, snap);
+  if (key === progress.lastKey && !progress.failed) return;
+  try{
+    authFetch(progressPatchPath(), {
+      method: 'PATCH', keepalive: true,
+      headers: { Prefer: 'return=representation' },
+      body: JSON.stringify({ session_state: snap })
+    }).then(function(res){ if (res.ok){ progress.lastKey = key; progress.failed = false; } }, function(){});
+  }catch(e){}
+}
+window.addEventListener('beforeunload', function(e){
+  if (hasUnsavedProgress()){ e.preventDefault(); e.returnValue = ''; }
+});
+window.addEventListener('pagehide', saveProgressQuietly);
+document.addEventListener('visibilitychange', function(){ if (document.visibilityState === 'hidden') saveProgressQuietly(); });
+
+function progressNoteText(){
+  if (state.group && state.group.isDemo) return '';
+  if (progress.exitFailed) return 'We couldn\'t save to your account just now. Your progress is kept on this device, so you can try again or keep going.';
+  if (progress.expired) return StudentSession.EXPIRED_MESSAGE + ' Your progress is kept on this device.';
+  if (progress.failed) return 'Not saved to your account yet. Your progress is kept on this device and we\'ll try again after your next answer.';
+  return '';
+}
+function exitRowHTML(){
+  const note = progressNoteText();
+  let actions = '';
+  if (progress.exitFailed) actions = '<button class="btn-link" id="exit-anyway">Leave anyway</button>';
+  else if (progress.expired) actions = '<a class="btn-link" href="' + signInAgainURL() + '">Sign in again</a>';
+  return '<div class="exit-row"><span class="progress-note" id="progress-note">' + escHtml(note) + '</span>' + actions +
+    '<button class="btn-link" id="save-exit">' + (progress.exitFailed ? 'Try saving again' : 'Save and exit') + '</button></div>';
+}
+function updateProgressNote(){
+  const row = document.querySelector('#root .exit-row');
+  if (row && state.phase === 'running'){ row.outerHTML = exitRowHTML(); wireExitRow(); }
+}
+function wireExitRow(){
+  const b = document.getElementById('save-exit');
+  if (b) b.onclick = saveAndExit;
+  const a = document.getElementById('exit-anyway');
+  if (a) a.onclick = function(){ progress.leaving = true; goToTraining(); };
+}
+async function saveAndExit(){
+  if (state.group.isDemo){ progress.leaving = true; location.href = TRAINER_URL; return; }
+  const b = document.getElementById('save-exit');
+  if (b){ b.disabled = true; b.textContent = 'Saving...'; }
+  const ok = await saveProgress();
+  if (!ok){ progress.exitFailed = true; updateProgressNote(); return; }
+  progress.exitFailed = false;
+  progress.leaving = true;
+  state.phase = 'exited';
+  render();
+  setTimeout(goToTraining, 2500);
+}
+function exitedHTML(){
+  return '<div class="test-card test-start"><h2>Your progress is saved.</h2><p>You can continue this round any time.</p><div class="result-actions">' + returnButtonHTML() + '</div></div>';
+}
+
+// ---- picking up where the student left off ----
+function validSavedState(g, s){
+  try{
+    if (!g || !s || s.v !== PROGRESS_VERSION || s.roundId !== g.id) return null;
+    const words = roundWordList(g).sort();
+    if (!words.length || JSON.stringify((s.words || []).slice().sort()) !== JSON.stringify(words)) return null;
+    const inRound = {}; words.forEach(function(w){ inRound[w] = true; });
+    if (!Array.isArray(s.groups) || !s.groups.length) return null;
+    const flat = [].concat.apply([], s.groups).slice().sort();
+    if (JSON.stringify(flat) !== JSON.stringify(words)) return null;
+    if (!Array.isArray(s.queue) || !s.queue.length) return null;
+    const okItem = s.queue.every(function(q){
+      return q && inRound[q.w] && [0,1,2,3].indexOf(q.s) !== -1 && (q.p === 1 || q.p === 2) &&
+        Number.isInteger(q.g) && q.g >= 0 && q.g < s.groups.length;
+    });
+    if (!okItem) return null;
+    if (!Number.isInteger(s.qi) || s.qi < 0 || s.qi > s.queue.length) return null;
+    const results = s.results || {};
+    if (typeof results !== 'object' || Array.isArray(results)) return null;
+    const okResults = Object.keys(results).every(function(w){ return inRound[w] && ['correct','missed','skipped'].indexOf(results[w]) !== -1; });
+    if (!okResults) return null;
+    if (!Array.isArray(s.retry) || !s.retry.every(function(w){ return inRound[w]; })) return null;
+    return s;
+  }catch(e){ return null; }
+}
+// The newer of the saved copy on the server and the one on this device.
+function savedStateFor(g){
+  if (!g || g.isDemo || !currentUser) return null;
+  const server = validSavedState(g, g.session_state);
+  const local = validSavedState(g, StudentSession.pending.get(PROGRESS_KEY, currentUser.id));
+  if (server && local) return (Date.parse(local.savedAt) || 0) > (Date.parse(server.savedAt) || 0) ? local : server;
+  return server || local;
+}
+function resumeLabel(s){
+  if (s.qi >= s.queue.length) return 'All questions done — save your results';
+  const q = s.queue[s.qi];
+  const groupPart = s.groups.length > 1 ? 'Group ' + (q.g + 1) + ' of ' + s.groups.length + ' · ' : '';
+  return 'Continue where you left off (' + groupPart + (q.r ? 'Quick review' : 'Step ' + (q.s + 1) + ' of 4') + ')';
+}
+function resumeRound(){
+  const s = state.resume;
+  const cat = state.group.category;
+  state.groups = s.groups;
+  state.queue = s.queue.map(function(q){
+    return { word: q.w, entry: findWordEntry(cat, q.w), step: q.s, pass: q.p, group: q.g, review: !!q.r, endsGroupPass: !!q.e };
+  });
+  state.results = Object.assign({}, s.results);
+  state.needsSecondPass = {};
+  s.retry.forEach(function(w){ state.needsSecondPass[w] = true; });
+  state.saveError = null;
+  state.progressMax = 0;
+  state.resume = null;
+  state.qi = s.qi - 1;
+  state.phase = 'running';
+  goToNext();
+}
+function startOver(){
+  state.resume = null;
+  state.confirmStartOver = false;
+  StudentSession.pending.clear(PROGRESS_KEY);
+  startQuiz();   // its first save replaces the saved progress
+}
+
 function selectCategoryGroup(id){
   state.group = state.openGroups.find(function(g){ return g.id === id; }) || state.group;
+  state.resume = savedStateFor(state.group);
+  state.confirmStartOver = false;
   state.phase = 'intro';
   render();
 }
@@ -1286,6 +1530,9 @@ async function finishRound(){
     render();
     return;
   }
+  // Until the final save succeeds, the saved progress says "all answered",
+  // so the round can still be saved from here or another device.
+  await saveProgress();
   await saveRound();
 }
 
@@ -1313,7 +1560,7 @@ async function saveRound(){
     updatedWords.forEach(function(w){ trainedWords[w.word] = true; });
     const allTrained = missed.length > 0 && missed.every(function(w){ return trainedWords[w]; });
     const newStatus = allTrained ? 'ready_for_post_test' : 'completed';
-    const patchBody = { words: updatedWords, status: newStatus, completed_at: new Date().toISOString(), notes: 'Training pct: ' + state.pct + '%' };
+    const patchBody = { words: updatedWords, status: newStatus, completed_at: new Date().toISOString(), notes: 'Training pct: ' + state.pct + '%', session_state: null };
     if (newStatus === 'ready_for_post_test') patchBody.ready_at = new Date().toISOString();
 
     const res = await authFetch('/rest/v1/vocab_training_groups?id=eq.' + encodeURIComponent(state.group.id), {
@@ -1331,6 +1578,7 @@ async function saveRound(){
       throw new Error('Save failed: the round was not updated');
     }
     StudentSession.pending.clear(PENDING_KEY);
+    StudentSession.pending.clear(PROGRESS_KEY);
   }catch(e){
     state.saveError = e.message;
     state.sessionExpired = !!e.sessionExpired;
@@ -1382,6 +1630,7 @@ async function init(){
   state.openGroups = groups;
   if (groups.length === 1){
     state.group = groups[0];
+    state.resume = savedStateFor(state.group);
     state.phase = 'intro';
   } else {
     state.phase = 'category-picker';

@@ -22,21 +22,40 @@ function between(s, from, to){
 }
 var code = between(src, 'const DATA', '\n};') + '\n};\n' +
   'function shuffleArray(arr){ const a = arr.slice(); for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); const t=a[i]; a[i]=a[j]; a[j]=t; } return a; }\n' +
-  'let state = {}; let rendered = 0; let finished = false;\n' +
+  'let state = {}; let rendered = 0; let finished = false; let currentUser = null;\n' +
+  'var window = { addEventListener: function(){} };\n' +
+  'var document = { addEventListener: function(){}, getElementById: function(){ return null; }, querySelector: function(){ return null; }, visibilityState: "visible" };\n' +
+  'var StudentSession = { pending: { put: function(){}, get: function(){ return null; }, clear: function(){} }, EXPIRED_MESSAGE: "" };\n' +
+  'function authFetch(){ return Promise.reject(new Error("no network in tests")); }\n' +
   'function render(){ rendered++; }\nfunction finishRound(){ finished = true; }\n' +
   between(src, 'function findWordEntry', 'function selectCategoryGroup') +
   '\nreturn { DATA: DATA, getState: function(){ return state; }, setState: function(s){ state = s; }, isFinished: function(){ return finished; }, reset: function(){ finished = false; },' +
-  ' startQuiz: startQuiz, advanceStep: advanceStep, handleSentenceOutcome: handleSentenceOutcome, splitIntoGroups: splitIntoGroups };';
+  ' startQuiz: startQuiz, advanceStep: advanceStep, handleSentenceOutcome: handleSentenceOutcome, splitIntoGroups: splitIntoGroups,' +
+  ' snapshot: progressSnapshot, validSavedState: validSavedState, resumeRound: resumeRound };';
 var R = (new Function(code))();
 
 // Plays one round. outcome(word, pass) returns 'pass', 'fail' or 'skip' for the sentence step.
-function play(words, outcome, isDemo){
+function play(words, outcome, isDemo, stops){
   R.reset();
   R.setState({ phase: 'intro', group: { id: isDemo ? 'demo' : 'g1', category: 'gre', round_number: 1, isDemo: !!isDemo,
     words: words.map(function(w){ return { word: w, status: null }; }) } });
   R.startQuiz();
   var shown = [];
+  var resumed = 0, resumedInSecondPass = 0;
   for (var guard = 0; guard < 500 && !R.isFinished(); guard++){
+    if (stops && stops.indexOf(guard) !== -1){
+      // "Save and exit", then open the round again (as on another device): the
+      // saved copy goes through JSON and the same checks as in the page.
+      var g = R.getState().group;
+      var saved = JSON.parse(JSON.stringify(R.snapshot()));
+      R.setState({ phase: 'intro', group: JSON.parse(JSON.stringify(g)) });
+      var ok = R.validSavedState(R.getState().group, saved);
+      if (!ok) throw new Error('saved progress rejected at question ' + guard);
+      R.getState().resume = ok;
+      R.resumeRound();
+      resumed++;
+      if (R.getState().queue[R.getState().qi] && R.getState().queue[R.getState().qi].pass === 2) resumedInSecondPass++;
+    }
     var st = R.getState(), item = st.queue[st.qi];
     shown.push({ word: item.word, step: item.step, pass: item.pass, group: item.group, review: item.review });
     if (item.step === 3){
@@ -46,7 +65,7 @@ function play(words, outcome, isDemo){
       R.advanceStep();
     }
   }
-  return { shown: shown, results: R.getState().results, groups: R.getState().groups };
+  return { shown: shown, results: R.getState().results, groups: R.getState().groups, resumed: resumed, resumedInSecondPass: resumedInSecondPass };
 }
 
 function check(words, run, outcome){
@@ -99,6 +118,23 @@ for (var n = 1; n <= 12; n++){
 }
 out('Random rounds: ' + runs + ' played (1-12 words), ' + failures + ' broke a rule.');
 
+// 1b) stop and resume at random points: same order, same results
+var resumeRuns = 0, resumeFails = 0, resumes = 0, resumesInSecondPass = 0;
+for (var t2 = 0; t2 < 600; t2++){
+  var n2 = 2 + (t2 % 11);
+  var words2 = all.slice(0).sort(function(){ return Math.random() - 0.5; }).slice(0, n2);
+  var o2 = {}; words2.forEach(function(w){ var r = Math.random(); o2[w + 1] = r < 0.5 ? 'pass' : (r < 0.75 ? 'fail' : 'skip'); r = Math.random(); o2[w + 2] = r < 0.5 ? 'pass' : (r < 0.75 ? 'fail' : 'skip'); });
+  var outcome2 = function(w, p){ return o2[w + p]; };
+  var stops = []; for (var k = 0; k < 3; k++) stops.push(1 + Math.floor(Math.random() * (n2 * 7)));   // past the first pass too
+  var run2;
+  try { run2 = play(words2, outcome2, false, stops); } catch(e){ resumeFails++; if (resumeFails < 5) out('resume: ' + e.message); continue; }
+  resumes += run2.resumed; resumesInSecondPass += run2.resumedInSecondPass;
+  var errs2 = check(words2, run2, outcome2);
+  resumeRuns++;
+  if (errs2.length){ resumeFails++; if (resumeFails < 5) out('resume n=' + n2 + ': ' + errs2.join('; ')); }
+}
+out('Stop-and-resume rounds: ' + resumeRuns + ' played (2-12 words), ' + resumes + ' stops (' + resumesInSecondPass + ' during a second pass), ' + resumeFails + ' broke a rule or changed a result.');
+
 // 2) the example rounds, printed as tables
 var examples = [
   // fail: { word index: [first sentence, second sentence] }
@@ -130,4 +166,4 @@ examples.forEach(function(ex){
 // 3) demo rounds use the same order
 var demoErrs = check(all.slice(0, 6), play(all.slice(0, 6), function(){ return 'pass'; }, true), function(){ return 'pass'; });
 out('\nDemo round (6 words): ' + (demoErrs.length ? demoErrs.join('; ') : 'same order rules OK'));
-if (failures && typeof process !== 'undefined') process.exitCode = 1;
+if ((failures || resumeFails) && typeof process !== 'undefined') process.exitCode = 1;
