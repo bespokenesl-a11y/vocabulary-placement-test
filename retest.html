@@ -1,5 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
+<script src="idle-timeout.js"></script>
 <script>
 (function(){
   "use strict";
@@ -1077,6 +1078,7 @@ function buildStepQuestion(item){
 function selectMCOption(i){
   if (state.mcChosen !== null) return;
   state.mcChosen = i;
+  if (window.IdleTimeout) IdleTimeout.activity();   // an answer counts as activity
   render();
   saveProgress();
 }
@@ -1213,6 +1215,7 @@ function advanceStep(){
 function handleSentenceOutcome(text, skipped){
   const item = state.queue[state.qi];
   const passed = !skipped && sentenceHeuristicPasses(text, item.entry);
+  if (window.IdleTimeout) IdleTimeout.activity();   // an answer counts as activity
   if (item.pass === 1){
     if (passed){
       state.results[item.word] = 'correct';
@@ -1386,6 +1389,15 @@ async function saveAndExit(){
   render();
   setTimeout(goToTraining, 2500);
 }
+// Signed out after inactivity (idle-timeout.js): the round is saved first,
+// with the same save as Save and exit. If that save fails, idle-timeout.js
+// keeps the student on this page and asks them to sign in again; the copy on
+// this device lets them continue afterwards.
+if (window.IdleTimeout) IdleTimeout.setSaver({
+  hasWork: function(){ return canSaveProgress() && state.phase === 'running' && !progress.leaving; },
+  save: function(){ return saveProgress(); },
+  leave: function(){ progress.leaving = true; }
+});
 function exitedHTML(){
   return '<div class="test-card test-start"><h2>Your progress is saved.</h2><p>You can continue this round any time.</p><div class="result-actions">' + returnButtonHTML() + '</div></div>';
 }
